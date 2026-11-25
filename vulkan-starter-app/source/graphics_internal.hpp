@@ -4,6 +4,8 @@
 #include <string>
 #include <memory>
 #include <algorithm>
+#include <span>
+#include <cstring>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -60,8 +62,8 @@ struct Material {
 
 struct Vertex {
 	glm::vec3 position;
-	glm::vec3 color;
 	glm::vec3 norm;
+	glm::vec2 uv;
 };
 
 struct FrameUniform {
@@ -77,6 +79,18 @@ struct ObjectUnifrom {
 	glm::mat4 model;
 	alignas(16) glm::vec3 color_multiply;
     alignas(16) Material material;
+};
+
+struct SamplingPush {
+	float nontrivial;
+	float time;
+};
+
+struct TextureData {
+	VkImage image = VK_NULL_HANDLE;
+	VmaAllocation alloc = nullptr;
+	VkImageView view = VK_NULL_HANDLE;
+	VkExtent2D extent{};
 };
 
 class Camera {
@@ -124,7 +138,7 @@ private:
 
 class Pyramid {
 public:
-	Pyramid(const std::array<glm::vec3, 4>& vertcies, const Material& material); 
+	Pyramid(const std::array<glm::vec3, 4>& vertcies, const Material& material, float uv_scale = 1.0f); 
 
 	const std::array<Vertex, 12>& getVertex() const noexcept;
 	const std::array<uint32_t, 12>& getIndex() const noexcept;
@@ -133,12 +147,16 @@ public:
 	void setPos(const glm::vec3& new_pos) noexcept;
 	void setDeformation(const glm::vec3& deformation) noexcept;	
 	void setColorMultipiles(const glm::vec3& mult) noexcept;
+	void setTextureIndex(uint32_t index) noexcept;
+	void setNonTrivialSampling(bool enable) noexcept;
 
 	const glm::vec3& getAngles() const noexcept;
 	const glm::vec3& getPos() const noexcept;
 	const glm::vec3& getDeformation() const noexcept;	
 
 	const glm::vec3& getColorMultiplier() const noexcept;	
+	uint32_t getTextureIndex() const noexcept;
+	bool isNonTrivialSampling() const noexcept;
 
 	glm::mat4 getModel() const;
 
@@ -152,8 +170,11 @@ private:
 	glm::vec3 center_;
 	glm::vec3 angles_{0, 0, 0};
 	glm::vec3 deformation_{1, 1, 1};
-	glm::vec3 color_multiply_{0.5, 0.5, 0.5};
+	glm::vec3 color_multiply_{1.0f, 1.0f, 1.0f};
     Material material_;
+	uint32_t texture_index_ = 0;
+	bool nontrivial_sampling_ = false;
+	float uv_scale_ = 1.0f;
 	std::array<Vertex, 12> verticies_;
 	std::array<uint32_t, 12> indexes_;
 };
@@ -176,9 +197,6 @@ struct Context {
 	VkBuffer vertex_buffer;
 	VkBuffer index_buffer;
 
-	Vertex* vertex_memory;
-	uint32_t* index_memory;
-
 	Camera cam{7.0f, 0.004};
 
 	glm::vec3 direction_light{-0.3f, -1.0f, -0.5f};
@@ -193,7 +211,8 @@ struct FrameData {
 
 enum class BufferType: std::size_t {
 	Uniform = 0,
-	Storage = 1
+	Storage = 1,
+	UniformDynamic = 2
 };
 
 
@@ -202,11 +221,13 @@ namespace {
 inline constexpr std::array descriptor_type_for{
     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
 };
 
 inline constexpr std::array buffer_usage_for{
     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
 };
 
 }
@@ -215,6 +236,7 @@ template <BufferType type>
 class BufferStorage {
 	static constexpr std::size_t IDX = static_cast<std::size_t>(type);
 
+public:
     static constexpr VkDescriptorType desc_type =
         descriptor_type_for[IDX];
 
@@ -222,7 +244,6 @@ class BufferStorage {
         buffer_usage_for[IDX]
         | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
-public:
     BufferStorage() = default;
     BufferStorage(const BufferStorage&) = delete;
     BufferStorage& operator=(const BufferStorage&) = delete;
@@ -271,8 +292,6 @@ public:
         BufferStorage h;
         h.device_ = device;
         h.allocator_ = allocator;
-        //h.desc_pool_ = pool;
-        //h.desc_set_layout_ = layout;
         h.size_ = size;
 
         const VkBufferCreateInfo buf_info = {
@@ -572,6 +591,173 @@ private:
 
 };
 
+template <typename T, BufferType type = BufferType::UniformDynamic>
+class DynamicBuffer : BufferStorage<type>{
+using Base = BufferStorage<type>;
+public:
+    using Base::createLayout;
+    using Base::buffer;
+    using Base::alloc;
+    using Base::size;
+    using Base::raw;
+    using Base::descriptorSet;
+    using Base::descriptorSetLayout;
+    using Base::isMapped;
+    using Base::flush;
+    using Base::destroy;
+
+    DynamicBuffer() = default;
+    DynamicBuffer(DynamicBuffer&&) noexcept = default;
+    DynamicBuffer& operator=(DynamicBuffer&&) noexcept = default;
+    DynamicBuffer(const DynamicBuffer&) = delete;
+    DynamicBuffer& operator=(const DynamicBuffer&) = delete;
+    ~DynamicBuffer() = default;
+
+	static std::expected<DynamicBuffer, std::string>
+    createBuffer(VkDevice device, VmaAllocator allocator, VkDescriptorSet set,
+                 uint32_t max_count, uint32_t binding, VkDeviceSize stride)
+    {
+        auto base = Base::create(device, allocator, set, stride * max_count, binding);
+        if (!base) return std::unexpected(base.error());
+
+        DynamicBuffer h;
+        h.stride_ = stride;
+        static_cast<Base&>(h) = std::move(*base);
+
+        const VkDescriptorBufferInfo buf_desc = {
+            .buffer = h.buffer(),
+            .offset = 0,
+            .range  = stride,
+        };
+        const VkWriteDescriptorSet write = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet  = h.descriptorSet(),
+            .dstBinding = binding,
+            .descriptorCount = 1,
+            .descriptorType = Base::desc_type,
+            .pBufferInfo = &buf_desc,
+        };
+        vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+
+        return h;
+    }
+
+    T& operator[](uint32_t i) noexcept {
+        return *reinterpret_cast<T*>(this->raw() + stride_ * i);
+    }
+    const T& operator[](uint32_t i) const noexcept {
+        return *reinterpret_cast<const T*>(this->raw() + stride_ * i);
+    }
+
+    VkDeviceSize stride() const noexcept {
+        return stride_;
+    }
+
+private:
+    VkDeviceSize stride_ = 0;
+
+};
+
+class StagingBuffer {
+public:
+	StagingBuffer() = default;
+	StagingBuffer(const StagingBuffer&) = delete;
+	StagingBuffer& operator=(const StagingBuffer&) = delete;
+	StagingBuffer(StagingBuffer&& o) noexcept { moveFrom(std::move(o)); }
+	StagingBuffer& operator=(StagingBuffer&& o) noexcept {
+		if (this != &o) {
+			destroy();
+			moveFrom(std::move(o));
+		}
+		return *this;
+	}
+	~StagingBuffer() { destroy(); }
+
+	static std::expected<StagingBuffer, std::string>
+	create(VkDevice device, VmaAllocator allocator, VkDeviceSize capacity) {
+		StagingBuffer h;
+		h.device_ = device;
+		h.allocator_ = allocator;
+		h.capacity_ = capacity;
+
+		const VkBufferCreateInfo buf_info = {
+			.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+			.size = capacity,
+			.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+		};
+		const VmaAllocationCreateInfo alloc_info = {
+			.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT
+					| VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+			.usage = VMA_MEMORY_USAGE_AUTO,
+		};
+
+		VmaAllocationInfo vma_info{};
+		if (vmaCreateBuffer(allocator, &buf_info, &alloc_info, &h.buffer_, &h.alloc_, &vma_info) != VK_SUCCESS) {
+			return std::unexpected("Couldn't create staging buffer");
+		}
+		h.data_ = reinterpret_cast<std::byte*>(vma_info.pMappedData);
+
+		return h;
+	}
+
+	template <typename T>
+	std::expected<VkDeviceSize, std::string>
+	push(std::span<T> data) {
+		return pushBytes(data.data(), data.size_bytes(), alignof(T));
+	}
+
+	VkBuffer buffer() const noexcept { return buffer_; }
+	VkDeviceSize capacity() const noexcept { return capacity_; }
+
+	void destroy() noexcept {
+		if (buffer_ != VK_NULL_HANDLE) {
+			vmaDestroyBuffer(allocator_, buffer_, alloc_);
+		}
+		buffer_ = VK_NULL_HANDLE;
+		alloc_ = nullptr;
+		data_ = nullptr;
+		capacity_ = 0;
+		offset_ = 0;
+		device_ = VK_NULL_HANDLE;
+		allocator_ = nullptr;
+	}
+
+private:
+	std::expected<VkDeviceSize, std::string>
+	pushBytes(const void* data, VkDeviceSize size, VkDeviceSize alignment) {
+		alignment = std::max<VkDeviceSize>(alignment, 4);
+		const VkDeviceSize start = (offset_ + alignment - 1) & ~(alignment - 1);
+
+		if (start + size > capacity_) {
+			return std::unexpected("Staging buffer overflow");
+		}
+
+		std::memcpy(data_ + start, data, size);
+		offset_ = start + size;
+
+		return start;
+	}
+
+	void moveFrom(StagingBuffer&& o) noexcept {
+		buffer_ = std::exchange(o.buffer_, VK_NULL_HANDLE);
+		alloc_ = std::exchange(o.alloc_, nullptr);
+		data_ = std::exchange(o.data_, nullptr);
+		capacity_ = std::exchange(o.capacity_, 0);
+		offset_ = std::exchange(o.offset_, 0);
+		device_ = std::exchange(o.device_, VK_NULL_HANDLE);
+		allocator_ = std::exchange(o.allocator_, nullptr);
+	}
+
+	VkBuffer buffer_ = VK_NULL_HANDLE;
+	VmaAllocation alloc_ = nullptr;
+	std::byte* data_ = nullptr;
+	VkDeviceSize capacity_ = 0;
+	VkDeviceSize offset_ = 0;
+	VkDevice device_ = VK_NULL_HANDLE;
+	VmaAllocator allocator_ = nullptr;
+};
+
 class BufferRegistry {
 public:
 	template<typename T, BufferType type>
@@ -582,6 +768,11 @@ public:
 	template<typename T, BufferType type>
 	static void registerBuffer(ArrayBuffer<T, type>& buffer) {
 		buffers_.push_back(std::make_unique<ArrayBufferErasure<T, type>>(buffer));	
+	}
+
+	template<typename T, BufferType type>
+	static void registerBuffer(DynamicBuffer<T, type>& buffer) {
+		buffers_.push_back(std::make_unique<DynamicBufferErasure<T, type>>(buffer));	
 	}
 
 	static void destroy() {
@@ -641,16 +832,31 @@ private:
 		ArrayBuffer<T, type>& handle_;
 	};
 
+	template<typename T, BufferType type>
+	class DynamicBufferErasure: public TypeErasureBase {
+	public:
+		DynamicBufferErasure(DynamicBuffer<T, type>& handle): handle_(handle) {}
+		virtual void destroy() final {
+			handle_.destroy();
+		}
+		VkDescriptorSetLayout descSetLayout() const noexcept final {
+			return handle_.descriptorSetLayout();
+		}
+	private:
+		DynamicBuffer<T, type>& handle_;
+	};
+
 	static std::vector<std::unique_ptr<TypeErasureBase>> buffers_;
 
 };
+
 
 
 extern Context context;
 
 void updateGlobalUniformBuffers();
 
-void drawAllObjects(const FrameData& fd);
+void drawAllObjects(const FrameData& fd, double time);
 
 bool initialize(GLFWwindow* const window);
 void shutdown();
@@ -659,6 +865,7 @@ void resize(uint32_t width, uint32_t height);
 
 ArrayBuffer<PointLight>& getPointBuffer();
 ArrayBuffer<ProjectorLight>& getProjBuffer();
+const std::vector<std::string>& getTextureNames() noexcept;
 
 FrameData prepare();
 void submitAndPresent();

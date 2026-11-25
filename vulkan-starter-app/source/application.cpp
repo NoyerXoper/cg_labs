@@ -36,6 +36,7 @@ void update([[maybe_unused]] double time, double mouse_dx, double mouse_dy, glm:
 	// ImGui::ShowDemoWindow();
 	static bool is_open_pos = false;
 	static bool is_open_color = false;
+	static bool is_open_texture = false;
 	static bool is_select_open = false;
 	static std::vector<char> is_playing_anim(objects.size(), 0);
 	static std::size_t selected = 0;
@@ -68,6 +69,7 @@ void update([[maybe_unused]] double time, double mouse_dx, double mouse_dy, glm:
             ImGui::MenuItem("Select figure", nullptr, &is_select_open);
             ImGui::MenuItem("Object settings", nullptr, &is_open_pos);
             ImGui::MenuItem("Color",                nullptr, &is_open_color);
+            ImGui::MenuItem("Texture",              nullptr, &is_open_texture);
             ImGui::MenuItem("Is perscpective",                nullptr, &graphics::internal::Camera::is_persp);
 			ImGui::MenuItem("Directional light", nullptr, &is_directional_light);
             ImGui::MenuItem("Point lights", nullptr, &is_showing_point_lights);
@@ -168,6 +170,41 @@ void update([[maybe_unused]] double time, double mouse_dx, double mouse_dy, glm:
 			}
 
 			ImGui::Text("vertex color: (%.2f, %.2f, %.2f)", c.x, c.y, c.z);
+		ImGui::End();
+	}
+
+	if (is_open_texture) {
+		ImGui::Begin("Texture", &is_open_texture);
+		const std::vector<std::string>& names = graphics::internal::getTextureNames();
+
+		if (!names.empty()) {
+			std::size_t texture_selected = objects[selected]->getTextureIndex();
+			if (texture_selected >= names.size()) {
+				texture_selected = 0;
+			}
+
+			std::string preview = names[texture_selected];
+			if (ImGui::BeginCombo("##texture", preview.c_str())) {
+				for (std::size_t i = 0; i < names.size(); ++i) {
+					const bool is_tex_selected = (texture_selected == i);
+					if (ImGui::Selectable(names[i].c_str(), is_tex_selected)) {
+						objects[selected]->setTextureIndex(static_cast<uint32_t>(i));
+					}
+					if (is_tex_selected) {
+						ImGui::SetItemDefaultFocus();
+					}
+				}
+				ImGui::EndCombo();
+			}
+		}
+
+		ImGui::Separator();
+
+		bool is_nontrivial = objects[selected]->isNonTrivialSampling();
+		if (ImGui::Checkbox("Non-trivial sampling", &is_nontrivial)) {
+			objects[selected]->setNonTrivialSampling(is_nontrivial);
+		}
+
 		ImGui::End();
 	}
 
@@ -401,7 +438,7 @@ void render(const graphics::internal::FrameData& fd, double time) {
 	}
 		*/
 
-	graphics::internal::drawAllObjects(fd);
+	graphics::internal::drawAllObjects(fd, time);
 
 	vkCmdEndRenderPass(fd.command_buffer);
 	vkEndCommandBuffer(fd.command_buffer);

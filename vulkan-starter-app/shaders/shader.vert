@@ -5,13 +5,13 @@ struct Material {
     float shiny;
 };
 
-layout(location = 0) out vec3 outColour;
-layout(location = 1) out vec3 outNorm;
+layout(location = 0) out vec3 outNorm;
+layout(location = 1) out vec2 outUV;
 layout(location = 2) out vec3 outWorldPos;
 
 layout(location = 0) in vec3 inPos;
-layout(location = 1) in vec3 inColor;
-layout(location = 2) in vec3 inNorm;
+layout(location = 1) in vec3 inNorm;
+layout(location = 2) in vec2 inUV;
 
 layout(std140, set = 0, binding = 0) uniform FrameUniform {
     mat4 view;
@@ -34,7 +34,7 @@ void main() {
     mat3 mat_for_norm = mat3(transpose(inverse(object_uniforms.model)));
     outNorm = mat_for_norm * inNorm;
 
-    outColour = inColor * object_uniforms.color_mult;
+    outUV = inUV;
     outWorldPos = vec3(global_position);
 
 

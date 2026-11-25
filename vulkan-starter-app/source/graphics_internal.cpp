@@ -7,8 +7,14 @@
 #include <string>
 #include <fstream>
 #include <cstring>
+#include <cctype>
+#include <limits>
 #include <ranges>
+#include <span>
+#include <filesystem>
 #include <expected>
+#include <algorithm>
+#include <concepts>
 
 #include <glm/gtx/string_cast.hpp>
 
@@ -30,6 +36,9 @@
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif // _MSC_VER
+
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
 
 #include <backends/imgui_impl_vulkan.h>
 
@@ -110,7 +119,6 @@ std::vector<Vertex> VertexIndexStorage::vertex_data = {};
 std::vector<Pyramid*> VertexIndexStorage::objects = {};
 
 
-
 void VertexIndexStorage::registerFigure(Pyramid& obj) {
 	objects.push_back(&obj);
 }
@@ -141,30 +149,21 @@ const std::vector<Pyramid*>& VertexIndexStorage::objectsData() noexcept {
 	return objects;
 }
 
-Pyramid::Pyramid(const std::array<glm::vec3, 4>& verticies, const Material& material): center_(0), material_(material) {
+Pyramid::Pyramid(const std::array<glm::vec3, 4>& verticies, const Material& material, float uv_scale)
+: center_(0), material_(material), uv_scale_(uv_scale) {
 	for(const glm::vec3& vert: verticies) {
 		center_ += vert;
 	}
 	center_ /= 4;
-	float maxAbs = 0;
 
 	std::array<Vertex, 4> vv;
 
 	for(auto&& [v, b]: std::views::zip(vv, verticies)) {
-		v = Vertex{b};
+		v = Vertex{.position = b};
 	}
 
 	for (Vertex& vert: vv) {
 		vert.position -= center_;
-		maxAbs = std::max(maxAbs, std::abs(vert.position.x));
-		maxAbs = std::max(maxAbs, std::abs(vert.position.y));
-		maxAbs = std::max(maxAbs, std::abs(vert.position.z));
-	}
-	if (maxAbs > 0) {
-		for (Vertex& vert: vv) {
-			vert.color = vert.position / maxAbs;
-			vert.color = (vert.color + 1.0f) * 0.5f;
-		}
 	}
 
 	constexpr std::array<std::array<uint32_t, 3>, 4> triangles = {{
@@ -181,22 +180,41 @@ Pyramid::Pyramid(const std::array<glm::vec3, 4>& verticies, const Material& mate
 			std::swap(v0, v1);
 			norm *= -1;
 		} 
+		norm = glm::normalize(norm);
 
-		verticies_[i] = vv[v0];
-		verticies_[i].norm = norm;
-		i++;
+		glm::vec3 helper = std::abs(norm.y) < 0.9f
+			? glm::vec3{0.0f, 1.0f, 0.0f}
+			: glm::vec3{1.0f, 0.0f, 0.0f};
+		glm::vec3 tangent = glm::normalize(glm::cross(norm, helper));
+		glm::vec3 bitangent = glm::normalize(glm::cross(norm, tangent));
 
-		verticies_[i] = vv[v1];
-		verticies_[i].norm = norm;
-		i++;
+		const std::array<uint32_t, 3> face = {v0, v1, v2};
+		std::array<glm::vec2, 3> projected{};
 
-		verticies_[i] = vv[v2];
-		verticies_[i].norm = norm;
-		i++;
+		glm::vec2 min{std::numeric_limits<float>::max()};
+		glm::vec2 max{std::numeric_limits<float>::lowest()};
+		for (std::size_t j = 0; j < face.size(); ++j) {
+			projected[j] = {
+				glm::dot(vv[face[j]].position, tangent),
+				glm::dot(vv[face[j]].position, bitangent)
+			};
+			min = glm::min(min, projected[j]);
+			max = glm::max(max, projected[j]);
+		}
+		glm::vec2 extent = max - min;
+		extent.x = std::max(extent.x, 1e-6f);
+		extent.y = std::max(extent.y, 1e-6f);
+
+		for (std::size_t j = 0; j < face.size(); ++j) {
+			verticies_[i] = vv[face[j]];
+			verticies_[i].norm = norm;
+			verticies_[i].uv = (projected[j] - min) / extent * uv_scale_;
+			++i;
+		}
 	}
 
-	for (uint32_t i = 0; i < 12; ++i) {
-        indexes_[i] = i;
+	for (uint32_t k = 0; k < 12; ++k) {
+        indexes_[k] = k;
     }
 }
 
@@ -236,6 +254,14 @@ void Pyramid::setColorMultipiles(const glm::vec3& mult) noexcept {
 	color_multiply_ = mult;
 }
 
+void Pyramid::setTextureIndex(uint32_t index) noexcept {
+	texture_index_ = index;
+}
+
+void Pyramid::setNonTrivialSampling(bool enable) noexcept {
+	nontrivial_sampling_ = enable;
+}
+
 Material& Pyramid::getMaterial() noexcept {
 	return material_;
 }
@@ -254,6 +280,14 @@ const glm::vec3& Pyramid::getDeformation() const noexcept {
 
 const glm::vec3& Pyramid::getColorMultiplier() const noexcept {
 	return color_multiply_;
+}
+
+uint32_t Pyramid::getTextureIndex() const noexcept {
+	return texture_index_;
+}
+
+bool Pyramid::isNonTrivialSampling() const noexcept {
+	return nontrivial_sampling_;
 }
 
 
@@ -308,13 +342,14 @@ VkFence vk_fence_frame_in_flight;
 VkCommandPool vk_command_pool;
 VkCommandBuffer vk_command_buffer;
 
+VkCommandPool vk_upload_command_pool;
+
 VkDescriptorPool vk_imgui_descriptor_pool;
 VkRenderPass vk_imgui_render_pass;
 std::vector<VkFramebuffer> vk_imgui_framebuffers;
 VkCommandPool vk_imgui_command_pool;
 VkCommandBuffer vk_imgui_command_buffer;
 
-// std::vector<VkDescriptorSet> vk_uniform_buffer_descriptor_set;
 
 VkShaderModule loadShaderModule(const char path[]) {
 	std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -361,6 +396,206 @@ VkFormat selectDepthFormat(VkPhysicalDevice physical_device) {
 	}
 
 	return VK_FORMAT_UNDEFINED;
+}
+
+void recordBufferCopy(VkCommandBuffer cmd, const StagingBuffer& staging, VkDeviceSize offset,
+                      VkBuffer dst, VkDeviceSize size) {
+	const VkBufferCopy region = {
+		.srcOffset = offset,   
+		.dstOffset = 0,
+		.size = size,
+	};
+	vkCmdCopyBuffer(cmd, staging.buffer(), dst, 1, &region);
+}
+
+void recordImageUpload(VkCommandBuffer cmd, const StagingBuffer& staging, VkDeviceSize offset,
+                       VkImage image, VkExtent2D extent) {
+	const VkImageMemoryBarrier to_transfer_dst = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.srcAccessMask = 0,   
+		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,   
+		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,   
+		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,   
+		.image = image,
+		.subresourceRange = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.baseMipLevel = 0,
+			.levelCount = 1,
+			.baseArrayLayer = 0,
+			.layerCount = 1,
+		},
+	};
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+						 0, 0, nullptr, 0, nullptr, 1, &to_transfer_dst);
+
+	const VkBufferImageCopy region = {
+		.bufferOffset = offset,   
+		.bufferRowLength = 0,
+		.bufferImageHeight = 0,
+		.imageSubresource = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.mipLevel = 0,
+			.baseArrayLayer = 0,
+			.layerCount = 1,
+		},
+		.imageOffset = {0, 0, 0},
+		.imageExtent = {extent.width, extent.height, 1},
+	};
+	vkCmdCopyBufferToImage(cmd, staging.buffer(), image,
+						   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+	const VkImageMemoryBarrier to_shader_read = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,   
+		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		.image = image,
+		.subresourceRange = {
+			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.baseMipLevel = 0,
+			.levelCount = 1,
+			.baseArrayLayer = 0,
+			.layerCount = 1,
+		},
+	};
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+						 0, 0, nullptr, 0, nullptr, 1, &to_shader_read);
+}
+
+bool executeOneTimeCommands(std::invocable<VkCommandBuffer> auto record) {
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+
+	const VkCommandBufferAllocateInfo cmd_alloc = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = vk_upload_command_pool,
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		.commandBufferCount = 1,
+	};
+	if (vkAllocateCommandBuffers(context.device, &cmd_alloc, &cmd) != VK_SUCCESS) {
+		std::cerr << "Couldn't allocate one-time command buffer\n";
+		return false;
+	}
+
+	const VkFenceCreateInfo fence_info = {
+		.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+	};
+	if (vkCreateFence(context.device, &fence_info, nullptr, &fence) != VK_SUCCESS) {
+		vkFreeCommandBuffers(context.device, vk_upload_command_pool, 1, &cmd);
+		std::cerr << "Couldn't create one-time fence\n";
+		return false;
+	}
+
+	const VkCommandBufferBeginInfo begin_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+	};
+	if (vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS) {
+		vkFreeCommandBuffers(context.device, vk_upload_command_pool, 1, &cmd);
+		vkDestroyFence(context.device, fence, nullptr);
+		std::cerr << "Couldn't begin one-time command buffer\n";
+		return false;
+	}
+
+	record(cmd);
+
+	bool is_ok = vkEndCommandBuffer(cmd) == VK_SUCCESS;
+
+	if (is_ok) {
+		const VkSubmitInfo submit_info = {
+			.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+			.commandBufferCount = 1,
+			.pCommandBuffers = &cmd,
+		};
+		is_ok = vkQueueSubmit(context.graphics_queue, 1, &submit_info, fence) == VK_SUCCESS;
+	}
+
+	if (is_ok) {
+		is_ok = vkWaitForFences(context.device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+	}
+
+	vkFreeCommandBuffers(context.device, vk_upload_command_pool, 1, &cmd);
+	vkDestroyFence(context.device, fence, nullptr);
+
+	if (!is_ok) {
+		std::cerr << "Failed to submit one-time commands\n";
+	}
+	return is_ok;
+}
+
+struct LoadedTexture {
+	std::string name;
+	std::vector<std::byte> pixels;
+	VkExtent2D extent{};
+};
+
+std::vector<LoadedTexture> loaded_textures;
+std::vector<TextureData> textures;
+std::vector<std::string> texture_names;
+VkSampler texture_sampler = VK_NULL_HANDLE;
+
+VkDeviceSize object_uniform_stride = 0;
+constexpr uint32_t MAX_MODELS = 1024;
+
+bool loadTextures() {
+	std::error_code ec;
+	if (!std::filesystem::is_directory(TEXTURE_DIR, ec) || ec) {
+		std::cerr << "Textures directory not found: " TEXTURE_DIR "\n";
+	}
+
+	std::vector<std::filesystem::path> files;
+	if (!ec) {
+		for (const std::filesystem::directory_entry& entry: std::filesystem::directory_iterator(TEXTURE_DIR)) {
+			if (!entry.is_regular_file()) {
+				continue;
+			}
+			std::string ext = entry.path().extension().string();
+			std::ranges::transform(ext, ext.begin(), [](unsigned char c) { return std::tolower(c); });
+			if (ext == ".png" || ext == ".jpg" || ext == ".jpeg"
+			 || ext == ".bmp" || ext == ".tga" || ext == ".gif") {
+				files.push_back(entry.path());
+			}
+		}
+	}
+	std::ranges::sort(files);
+
+	for (const std::filesystem::path& path: files) {
+		int w = 0;
+		int h = 0;
+		int ch = 0;
+		unsigned char* pixels = stbi_load(path.c_str(), &w, &h, &ch, STBI_rgb_alpha);
+		if (pixels == nullptr) {
+			std::cerr << "Couldn't load texture: " << path << '\n';
+			continue;
+		}
+
+		LoadedTexture loaded;
+		loaded.name = path.stem().string();
+		loaded.extent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
+		const std::size_t size = loaded.extent.width * loaded.extent.height * 4;
+		loaded.pixels.resize(size);
+		std::memcpy(loaded.pixels.data(), pixels, size);
+		stbi_image_free(pixels);
+
+		loaded_textures.push_back(std::move(loaded));
+	}
+
+	if (loaded_textures.empty()) {
+		std::cerr << "No textures loaded, fallback to 1x1 white\n";
+		loaded_textures.push_back({
+			.name = "white",
+			.pixels = std::vector<std::byte>(4, std::byte{0xFF}),
+			.extent = {1, 1},
+		});
+	}
+
+	texture_names.reserve(loaded_textures.size());
+	for (const LoadedTexture& loaded: loaded_textures) {
+		texture_names.push_back(loaded.name);
+	}
+
+	return true;
 }
 
 bool initializeImGUI() {
@@ -669,8 +904,6 @@ bool rebuildSwapchain(uint32_t width, uint32_t height) {
 	return true;
 }
 
-// TRIAG
-
 VmaAllocation vertex_buffer_allocation = nullptr;
 
 bool createVertexBufferForShaders() {
@@ -679,12 +912,11 @@ bool createVertexBufferForShaders() {
 	VkBufferCreateInfo buffer_info {
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 		.size = VertexIndexStorage::vertexData().size() * sizeof(Vertex),
-		.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+		.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 		.sharingMode = VK_SHARING_MODE_EXCLUSIVE
 	};
 
 	VmaAllocationCreateInfo alloc_info {
-		.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
 		.usage = VMA_MEMORY_USAGE_AUTO
 	};
 	if (vmaCreateBuffer(context.allocator, &buffer_info, &alloc_info, &context.vertex_buffer, &vertex_buffer_allocation, nullptr) != VK_SUCCESS) {
@@ -692,12 +924,6 @@ bool createVertexBufferForShaders() {
         return false;
 	}
 
-	if(vmaMapMemory(context.allocator, vertex_buffer_allocation, (void**)&context.vertex_memory) != VK_SUCCESS) {
-		std::cerr << "Failed to map vertex buffer\n";
-        return false;
-	}
-
-	std::memcpy(context.vertex_memory, VertexIndexStorage::vertexData().data(), VertexIndexStorage::vertexData().size() * sizeof(Vertex));
     return true;
 }
 
@@ -711,50 +937,58 @@ bool createIndexBufferForShaders() {
 	VkBufferCreateInfo buffer_info {
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 		.size = idx_size_bytes,
-		.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+		.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 		.sharingMode = VK_SHARING_MODE_EXCLUSIVE
 	};
 
 	VmaAllocationCreateInfo alloc_info {
-		.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
 		.usage = VMA_MEMORY_USAGE_AUTO
 	};
 
 	VmaAllocationInfo alloc_result {};
 	if (vmaCreateBuffer(context.allocator, &buffer_info, &alloc_info, &context.index_buffer, &index_buffer_allocation, &alloc_result) != VK_SUCCESS) {
-		std::cerr << "Failed to create vertex buffer\n";
+		std::cerr << "Failed to create index buffer\n";
         return false;
 	}
-	std::memcpy(alloc_result.pMappedData, VertexIndexStorage::indexData().data(), idx_size_bytes);
     return true;
 }
 
-std::vector<BufferHandle<ObjectUnifrom>> buffers;
+DynamicBuffer<ObjectUnifrom> object_dyn;
 BufferHandle<FrameUniform> frame_buffer;
 VkDescriptorPool desc_pool = VK_NULL_HANDLE;
 
 VkDescriptorSetLayout stage_layout = VK_NULL_HANDLE;
 VkDescriptorSetLayout object_layout = VK_NULL_HANDLE;
+VkDescriptorSetLayout material_layout = VK_NULL_HANDLE;
 
 VkDescriptorSet stage_set;
-std::vector<VkDescriptorSet> object_sets;
+VkDescriptorSet object_set;
+std::vector<VkDescriptorSet> material_sets;
 
 bool createDescriptorPool() {
-	const uint32_t N = VertexIndexStorage::objectsData().size();
+	const uint32_t M = static_cast<uint32_t>(loaded_textures.size());
 	const VkDescriptorPoolSize pool_sizes[] = {
 		{
 			.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			.descriptorCount = N + 1 
+			.descriptorCount = 1
+		},
+		{
+			.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+			.descriptorCount = 1
 		},
 		{
 			.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 			.descriptorCount = 2
+		},
+		{
+			.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = M
 		}
 	};
 
 	const VkDescriptorPoolCreateInfo pool_info = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-		.maxSets = N + 1 + 2,
+		.maxSets = 2 + M,   
 		.poolSizeCount = sizeof(pool_sizes)/sizeof(pool_sizes[0]),
 		.pPoolSizes = pool_sizes
 	};
@@ -766,7 +1000,6 @@ bool createDescriptorPool() {
 }
 
 bool createDescriptorSetLayouts() {
-	const uint32_t N = VertexIndexStorage::objectsData().size();
 	VkDescriptorSetLayoutBinding stage_bindings[] = {
 	{
 		.binding = 0,
@@ -800,7 +1033,7 @@ bool createDescriptorSetLayouts() {
 	VkDescriptorSetLayoutBinding object_bindings[] = {
 	{
 		.binding = 0,
-		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
 		.descriptorCount = 1,
 		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 	},
@@ -815,36 +1048,66 @@ bool createDescriptorSetLayouts() {
 		return false;
 	}
 
+	VkDescriptorSetLayoutBinding material_bindings[] = {
+	{
+		.binding = 0,
+		.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+		.descriptorCount = 1,
+		.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+	},
+	};
+	VkDescriptorSetLayoutCreateInfo info_material{
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		.bindingCount = sizeof(material_bindings)/sizeof(material_bindings[0]),
+		.pBindings = material_bindings,
+	};
+	if (vkCreateDescriptorSetLayout(context.device, &info_material, nullptr, &material_layout) != VK_SUCCESS) {
+		std::cerr << "Couldn't create desc set layout for materials";
+		return false;
+	}
+
 	return true;
 
 }
 
 bool createDescriptorSets() {
-	const uint32_t N = VertexIndexStorage::objectsData().size();
-	const VkDescriptorSetAllocateInfo set_alloc_stage = {
+	const VkDescriptorSetAllocateInfo stage_alloc = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
 		.descriptorPool = desc_pool,
 		.descriptorSetCount = 1,
 		.pSetLayouts = &stage_layout,
 	};
-	if (vkAllocateDescriptorSets(context.device, &set_alloc_stage, &stage_set) != VK_SUCCESS) {
+	if (vkAllocateDescriptorSets(context.device, &stage_alloc, &stage_set) != VK_SUCCESS) {
 		std::cerr << "Couldn't allocate descriptor set for stage\n";
 		return false;
 	}
 
-	std::vector<VkDescriptorSetLayout> layouts(N, object_layout);
-
-	const VkDescriptorSetAllocateInfo set_alloc_object = {
+	const VkDescriptorSetAllocateInfo object_alloc = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
 		.descriptorPool = desc_pool,
-		.descriptorSetCount = N,
-		.pSetLayouts = layouts.data(),
+		.descriptorSetCount = 1,
+		.pSetLayouts = &object_layout,
 	};
 
-	object_sets.resize(N);
-
-	if (vkAllocateDescriptorSets(context.device, &set_alloc_object, object_sets.data()) != VK_SUCCESS) {
+	if (vkAllocateDescriptorSets(context.device, &object_alloc, &object_set) != VK_SUCCESS) {
 		std::cerr << "Couldn't allocate descriptor set for objects\n";
+		return false;
+	}
+
+	const uint32_t M = static_cast<uint32_t>(loaded_textures.size());
+	std::vector<VkDescriptorSetLayout> material_layouts(M, material_layout);
+
+	const VkDescriptorSetAllocateInfo material_alloc = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+		.descriptorPool = desc_pool,
+		.descriptorSetCount = M,
+		.pSetLayouts = material_layouts.data(),
+	};
+
+	material_sets.resize(M);
+
+	if (vkAllocateDescriptorSets(context.device, &material_alloc, material_sets.data()) != VK_SUCCESS) {
+		std::cerr << "Couldn't allocate descriptor sets for materials\n";
 		return false;
 	}
 
@@ -853,10 +1116,6 @@ bool createDescriptorSets() {
 }
 
 bool createUniformBuffer() {
-	const std::size_t N = VertexIndexStorage::objectsData().size();
-
-	buffers.reserve(N);
-
 	auto res = BufferHandle<FrameUniform>::createBuffer(context.device, context.allocator, stage_set, 0);
 
 	if (!res) {
@@ -868,19 +1127,18 @@ bool createUniformBuffer() {
 
 	BufferRegistry::registerBuffer(frame_buffer);
 
-	for (std::size_t i = 0; i < N; ++i) {
-		std::expected<BufferHandle<ObjectUnifrom>, std::string> res = BufferHandle<ObjectUnifrom>::createBuffer(context.device, context.allocator, object_sets[i], 0);
-		if (!res) {
-			for(std::size_t j = 0; j < i; ++j) {
-				buffers[j].destroy();
-			}
-			std::cerr << res.error() << std::endl;
-			return false;
-		}
+	auto dyn_res = DynamicBuffer<ObjectUnifrom>::createBuffer(
+		context.device, context.allocator, object_set, MAX_MODELS, 0, object_uniform_stride
+	);
 
-		buffers.push_back(std::move(res.value()));
-		BufferRegistry::registerBuffer(buffers.back());
+	if (!dyn_res) {
+		std::cerr << dyn_res.error() << std::endl;
+		return false;
 	}
+
+	object_dyn = std::move(dyn_res.value());
+
+	BufferRegistry::registerBuffer(object_dyn);
 
 	return true;
 }
@@ -950,6 +1208,150 @@ bool createStorageBuffers() {
 	return true;
 }
 
+bool createTextureSampler() {
+	const VkSamplerCreateInfo sampler_info = {
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = VK_FILTER_LINEAR,   
+		.minFilter = VK_FILTER_LINEAR,   
+		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,   
+		.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,   
+		.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+		.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+		.minLod = 0.0f,
+		.maxLod = 0.0f,
+	};
+	if (vkCreateSampler(context.device, &sampler_info, nullptr, &texture_sampler) != VK_SUCCESS) {
+		std::cerr << "Failed to create texture sampler\n";
+		return false;
+	}
+	return true;
+}
+
+bool createTextures() {
+	for (const LoadedTexture& loaded: loaded_textures) {
+		TextureData tex;
+
+		const VkImageCreateInfo image_info = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+			.imageType = VK_IMAGE_TYPE_2D,   
+			.format = VK_FORMAT_R8G8B8A8_UNORM,   
+			.extent = { loaded.extent.width, loaded.extent.height, 1 },   
+			.mipLevels = 1,   
+			.arrayLayers = 1,   
+			.samples = VK_SAMPLE_COUNT_1_BIT,
+			.tiling = VK_IMAGE_TILING_OPTIMAL,   
+			.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,   
+			.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,   
+		};
+
+		const VmaAllocationCreateInfo alloc_info = {
+			.usage = VMA_MEMORY_USAGE_AUTO,
+		};
+
+		if (vmaCreateImage(context.allocator, &image_info, &alloc_info, &tex.image, &tex.alloc, nullptr) != VK_SUCCESS) {
+			std::cerr << "Couldn't create image for texture '" << loaded.name << "'\n";
+			return false;
+		}
+
+		const VkImageViewCreateInfo view_info = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+			.image = tex.image,   
+			.viewType = VK_IMAGE_VIEW_TYPE_2D,   
+			.format = VK_FORMAT_R8G8B8A8_UNORM,   
+			.subresourceRange = {
+				.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,   
+				.baseMipLevel = 0,   
+				.levelCount = 1,
+				.baseArrayLayer = 0,
+				.layerCount = 1,
+			},
+		};
+
+		if (vkCreateImageView(context.device, &view_info, nullptr, &tex.view) != VK_SUCCESS) {
+			std::cerr << "Couldn't create image view for texture '" << loaded.name << "'\n";
+			vmaDestroyImage(context.allocator, tex.image, tex.alloc);
+			return false;
+		}
+
+		tex.extent = loaded.extent;
+		textures.push_back(tex);
+	}
+
+	return createTextureSampler();
+}
+
+bool writeMaterialDescriptorSets() {
+	for (std::size_t i = 0; i < textures.size(); ++i) {
+		const VkDescriptorImageInfo image_info = {
+			.sampler = texture_sampler,   
+			.imageView = textures[i].view,   
+			.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		};
+		const VkWriteDescriptorSet write_info = {
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet  = material_sets[i],
+			.dstBinding = 0,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.pImageInfo = &image_info,
+		};
+		vkUpdateDescriptorSets(context.device, 1, &write_info, 0, nullptr);
+	}
+	return true;
+}
+
+bool uploadStaticData() {
+	VkDeviceSize capacity = 0;
+	capacity += VertexIndexStorage::vertexData().size() * sizeof(Vertex);
+	capacity += VertexIndexStorage::indexData().size() * sizeof(uint32_t);
+	for (const LoadedTexture& loaded: loaded_textures) {
+		capacity += loaded.pixels.size();
+	}
+	capacity += 64 * (loaded_textures.size() + 2);   
+
+	auto staging_res = StagingBuffer::create(context.device, context.allocator, capacity);
+	if (!staging_res) {
+		std::cerr << staging_res.error() << '\n';
+		return false;
+	}
+	StagingBuffer& staging = staging_res.value();
+
+	const VkDeviceSize vertex_bytes = VertexIndexStorage::vertexData().size() * sizeof(Vertex);
+	auto vertex_offset = staging.push(std::span{VertexIndexStorage::vertexData()});
+	if (!vertex_offset) {
+		std::cerr << vertex_offset.error() << '\n';
+		return false;
+	}
+
+	const VkDeviceSize index_bytes = VertexIndexStorage::indexData().size() * sizeof(uint32_t);
+	auto index_offset = staging.push(std::span{VertexIndexStorage::indexData()});
+	if (!index_offset) {
+		std::cerr << index_offset.error() << '\n';
+		return false;
+	}
+
+	std::vector<VkDeviceSize> texture_offsets;
+	texture_offsets.reserve(loaded_textures.size());
+	for (const LoadedTexture& loaded: loaded_textures) {
+		auto texture_offset = staging.push(std::span{loaded.pixels});
+		if (!texture_offset) {
+			std::cerr << texture_offset.error() << '\n';
+			return false;
+		}
+		texture_offsets.push_back(*texture_offset);
+	}
+
+	return executeOneTimeCommands([&](VkCommandBuffer cmd) {
+		recordBufferCopy(cmd, staging, *vertex_offset, context.vertex_buffer, vertex_bytes);
+		recordBufferCopy(cmd, staging, *index_offset, context.index_buffer, index_bytes);
+
+		for (std::size_t i = 0; i < loaded_textures.size(); ++i) {
+			recordImageUpload(cmd, staging, texture_offsets[i], textures[i].image, loaded_textures[i].extent);
+		}
+	});
+}
+
 bool createTriagonalPipeLine() {
 	VkShaderModule vertex_shader = loadShaderModule(SHADER_DIR "/shader.vert.spv");
 	VkShaderModule fragment_shader = loadShaderModule(SHADER_DIR "/shader.frag.spv");
@@ -991,13 +1393,13 @@ bool createTriagonalPipeLine() {
 			.location = 1,
 			.binding = 0,
 			.format = VK_FORMAT_R32G32B32_SFLOAT,
-			.offset = offsetof(Vertex, color)
+			.offset = offsetof(Vertex, norm)
 		},
 		{
 			.location = 2,
 			.binding = 0,
-			.format = VK_FORMAT_R32G32B32_SFLOAT,
-			.offset = offsetof(Vertex, norm)
+			.format = VK_FORMAT_R32G32_SFLOAT,
+			.offset = offsetof(Vertex, uv)
 		}
 	};
 
@@ -1060,12 +1462,22 @@ bool createTriagonalPipeLine() {
 	};
 	VkDescriptorSetLayout desc_set_layouts[] = {
 		stage_layout,
-		object_layout
+		object_layout,
+		material_layout
 	};
+
+	const VkPushConstantRange push_range = {
+		.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+		.offset = 0,
+		.size = sizeof(SamplingPush),
+	};
+
 	VkPipelineLayoutCreateInfo layout_info{
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
 		.setLayoutCount = sizeof(desc_set_layouts) / sizeof(desc_set_layouts[0]),
-		.pSetLayouts = desc_set_layouts
+		.pSetLayouts = desc_set_layouts,
+		.pushConstantRangeCount = 1,
+		.pPushConstantRanges = &push_range,
 	};
     if (vkCreatePipelineLayout(context.device, &layout_info, nullptr,
                                &context.pipeline_layout) != VK_SUCCESS) {
@@ -1107,7 +1519,6 @@ bool createTriagonalPipeLine() {
 
     return true;
 }
-// END TRIAG
 std::vector<Pyramid> pyramids;
 
 void registerPyramidsToStorage() {
@@ -1121,7 +1532,7 @@ void registerPyramidsToStorage() {
 Context context;
 
 void updateGlobalUniformBuffers() {
-	std::size_t N = buffers.size();
+	std::size_t N = VertexIndexStorage::objectsData().size();
 
 	frame_buffer->perspective = context.cam.getOrthoOrPerspective();
 	frame_buffer->view = context.cam.getView();
@@ -1132,38 +1543,56 @@ void updateGlobalUniformBuffers() {
 	vmaFlushAllocation(context.allocator, frame_buffer.alloc(), 0, sizeof(FrameUniform));
 
 	for(std::size_t i = 0; i < N; ++i) {
-		//buffers[i].data()->perspective = VertexIndexStorage::objectsData()[i]->getOrthoOrPerspective();
-		//buffers[i].data()->view = context.cam.getView();
-		buffers[i]->model = VertexIndexStorage::objectsData()[i]->getModel();
-		buffers[i]->color_multiply = VertexIndexStorage::objectsData()[i]->getColorMultiplier();
-		buffers[i]->material = VertexIndexStorage::objectsData()[i]->getMaterial();
-		vmaFlushAllocation(context.allocator, buffers[i].alloc(), 0, sizeof(ObjectUnifrom));
+		object_dyn[i].model = VertexIndexStorage::objectsData()[i]->getModel();
+		object_dyn[i].color_multiply = VertexIndexStorage::objectsData()[i]->getColorMultiplier();
+		object_dyn[i].material = VertexIndexStorage::objectsData()[i]->getMaterial();
 	}
+	object_dyn.flush(0, object_uniform_stride * N);
 }
 
-void drawAllObjects(const FrameData& fd) {
+void drawAllObjects(const FrameData& fd, double time) {
 	auto& scene_objects = graphics::internal::VertexIndexStorage::objectsData();
 
 	uint32_t drawn_verticies = 0;
-	const VkDescriptorSet frame_set = frame_buffer.descriptorSet();
-
-	const VkDescriptorSet point_light_set = point_lights.descriptorSet();
-
-	const VkDescriptorSet proj_light_set = proj_lights.descriptorSet();
 
 	vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics::internal::context.pipeline_layout, 0, 1, &stage_set, 0, nullptr);
 
 	for (std::size_t i = 0; i < scene_objects.size(); ++i) {
-		const VkDescriptorSet set = buffers[i].descriptorSet();
+		const uint32_t dynamic_offset = static_cast<uint32_t>(object_uniform_stride * i);
 		vkCmdBindDescriptorSets(
 			fd.command_buffer, 
 			VK_PIPELINE_BIND_POINT_GRAPHICS,
 			context.pipeline_layout,
 			1,
 			1,
-			&set,
+			&object_set,
+			1,
+			&dynamic_offset
+		);
+
+		VkDescriptorSet material_set = material_sets[scene_objects[i]->getTextureIndex()];
+		vkCmdBindDescriptorSets(
+			fd.command_buffer,
+			VK_PIPELINE_BIND_POINT_GRAPHICS,
+			context.pipeline_layout,
+			2,
+			1,
+			&material_set,
 			0,
 			nullptr
+		);
+
+		const SamplingPush push_data = {
+			.nontrivial = scene_objects[i]->isNonTrivialSampling() ? 1.0f : 0.0f,
+			.time = static_cast<float>(time),
+		};
+		vkCmdPushConstants(
+			fd.command_buffer,
+			context.pipeline_layout,
+			VK_SHADER_STAGE_FRAGMENT_BIT,
+			0,
+			sizeof(SamplingPush),
+			&push_data
 		);
 
 		vkCmdDrawIndexed(fd.command_buffer, scene_objects[i]->getIndex().size(), 1, drawn_verticies, 0, 0);
@@ -1192,6 +1621,11 @@ bool initialize(GLFWwindow* const window) {
 	registerPyramidsToStorage();
 
 	VertexIndexStorage::assembleBuffers();
+
+	if (!loadTextures()) {
+		std::cerr << "Couldn't load textures\n";
+		return false;
+	}
 
 	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 1, 0))
 				 .request_validation_layers()
@@ -1250,6 +1684,37 @@ bool initialize(GLFWwindow* const window) {
 		context.graphics_queue_index = result.value();
 	} else {
 		std::cerr << result.error().message() << '\n';
+		return false;
+	}
+
+	VkPhysicalDeviceProperties device_properties{};
+	vkGetPhysicalDeviceProperties(context.physical_device, &device_properties);
+
+	const VkDeviceSize uniform_alignment = device_properties.limits.minUniformBufferOffsetAlignment;
+	object_uniform_stride = sizeof(ObjectUnifrom);
+	if (uniform_alignment > 0) {
+		object_uniform_stride = (object_uniform_stride + uniform_alignment - 1) & ~(uniform_alignment - 1);
+	}
+
+	{
+		uint32_t family_count = 0;
+		vkGetPhysicalDeviceQueueFamilyProperties(context.physical_device, &family_count, nullptr);
+		std::vector<VkQueueFamilyProperties> families(family_count);
+		vkGetPhysicalDeviceQueueFamilyProperties(context.physical_device, &family_count, families.data());
+
+		if (family_count <= context.graphics_queue_index
+		 || (families[context.graphics_queue_index].queueFlags & VK_QUEUE_TRANSFER_BIT) == 0) {
+			std::cerr << "Graphics queue doesn't support transfer operations\n";
+			return false;
+		}
+	}
+
+	const VkCommandPoolCreateInfo upload_pool_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+		.queueFamilyIndex = context.graphics_queue_index,
+	};
+	if (vkCreateCommandPool(context.device, &upload_pool_info, nullptr, &vk_upload_command_pool) != VK_SUCCESS) {
+		std::cerr << "Failed to create upload command pool\n";
 		return false;
 	}
 
@@ -1419,8 +1884,23 @@ bool initialize(GLFWwindow* const window) {
 		std::cerr << "Couldn't create storage buffer\n";
 		return false;
 	}
+	if(!createTextures()) {
+		std::cerr << "Couldn't create textures\n";
+		return false;
+	}
+
+	if(!writeMaterialDescriptorSets()) {
+		std::cerr << "Couldn't write material descriptor sets\n";
+		return false;
+	}
+
 	if(!createTriagonalPipeLine()) {
 		std::cerr << "Couldn't create pipline for triangle\n";
+		return false;
+	}
+
+	if(!uploadStaticData()) {
+		std::cerr << "Couldn't upload static data to GPU\n";
 		return false;
 	}
 
@@ -1545,13 +2025,22 @@ void shutdown() {
 		vkDestroyImageView(context.device, vk_swapchain_image_views[i], nullptr);
 	}
 	vkDestroySwapchainKHR(context.device, vk_swapchain, nullptr);
-	vmaUnmapMemory(context.allocator, vertex_buffer_allocation);
+
+	vkDestroySampler(context.device, texture_sampler, nullptr);
+	for (const TextureData& tex: textures) {
+		vkDestroyImageView(context.device, tex.view, nullptr);
+		vmaDestroyImage(context.allocator, tex.image, tex.alloc);
+	}
+	textures.clear();
+
 	vmaDestroyBuffer(context.allocator, context.vertex_buffer, vertex_buffer_allocation);
 	vmaDestroyBuffer(context.allocator, context.index_buffer, index_buffer_allocation);
 	BufferRegistry::destroy();
 	vkDestroyDescriptorSetLayout(context.device, stage_layout, nullptr);
 	vkDestroyDescriptorSetLayout(context.device, object_layout, nullptr);
+	vkDestroyDescriptorSetLayout(context.device, material_layout, nullptr);
 	vkDestroyDescriptorPool(context.device, desc_pool, nullptr);
+	vkDestroyCommandPool(context.device, vk_upload_command_pool, nullptr);
 	vmaDestroyAllocator(context.allocator);
 
 	vkDestroyDevice(context.device, nullptr);
@@ -1577,6 +2066,10 @@ ArrayBuffer<PointLight>& getPointBuffer() {
 
 ArrayBuffer<ProjectorLight>& getProjBuffer() {
 	return proj_lights;
+}
+
+const std::vector<std::string>& getTextureNames() noexcept {
+	return texture_names;
 }
 
 FrameData prepare() {

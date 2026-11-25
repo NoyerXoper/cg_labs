@@ -44,6 +44,15 @@ int main() {
 		}, {{0.1, 0.1, 0.1}, 256.0}
 	});
 
+	graphics::internal::registerPyramid(graphics::internal::Pyramid{
+		std::array<glm::vec3, 4>{
+			glm::vec3 {-60.0f, -8.0f,  100.0f},
+			glm::vec3 { 60.0f, -8.0f,  100.0f},
+			glm::vec3 { 60.0f, -8.0f, -100.0f},
+			glm::vec3 {-60.0f, -8.0f, -100.0f},
+		}, {{0.3, 0.3, 0.3}, 8.0}, 10.0f
+	});
+
 	if (!glfwInit()) {
 		std::cerr << "Failed to initialize GLFW\n";
 		return EXIT_FAILURE;
