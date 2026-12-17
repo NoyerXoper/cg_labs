@@ -3,6 +3,7 @@
 layout(location = 0) in vec3 inNorm;
 layout(location = 1) in vec2 inUV;
 layout(location = 2) in vec3 inWorldPos;
+layout(location = 3) in vec4 inShadowPos;
 
 layout(location = 0) out vec4 outColor;
 
@@ -30,6 +31,7 @@ struct ProjectorLight {
 layout(std140, set = 0, binding = 0) uniform FrameUniform {
     mat4 view;
     mat4 perspective;
+    mat4 light_vp;
     vec3 camera_pos;
     vec3 light_direction;
     vec3 light_color;
@@ -53,6 +55,7 @@ layout(std430, set = 0, binding = 2) readonly buffer ProjLightBuffer {
 } proj;
 
 layout(set = 2, binding = 0) uniform sampler2D albedo_texture;
+layout(set = 2, binding = 1) uniform sampler2DShadow shadow_map;
 
 layout(push_constant) uniform SamplingPush {
     float nontrivial;
@@ -204,11 +207,30 @@ vec3 sampleAlbedo() {
     return mixed * (0.85 + 0.15 * sin(t));
 }
 
+float computeShadow() {
+    vec3 ndc = inShadowPos.xyz / inShadowPos.w;
+
+    if (ndc.x < -1.0 || ndc.x > 1.0 ||
+        ndc.y < -1.0 || ndc.y > 1.0 ||
+        ndc.z <  0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+
+    vec3 uvz = vec3(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
+
+    return texture(shadow_map, uvz);
+}
+
 void main() {
     vec3 N = normalize(inNorm);
     vec3 V = normalize(frame_uniforms.camera_pos - inWorldPos);
 
     albedo = sampleAlbedo() * object_uniforms.color_mult;
 
-    outColor = vec4(applyAmbient(N, V) + applyDirectional(N, V) + applyPoint(N, V) + applyProject(N, V), 1);
+    float shadow = computeShadow();
+
+    outColor = vec4(applyAmbient(N, V)
+                  + shadow * applyDirectional(N, V)
+                  + applyPoint(N, V)
+                  + applyProject(N, V), 1);
 }

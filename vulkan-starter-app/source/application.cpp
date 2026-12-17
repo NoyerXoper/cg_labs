@@ -216,6 +216,20 @@ void update([[maybe_unused]] double time, double mouse_dx, double mouse_dy, glm:
 
 		ImGui::ColorEdit3("Color", &graphics::internal::context.color_light.x);
 		ImGui::SliderFloat("ambient", &graphics::internal::context.ambient, 0, 1.0);
+
+		ImGui::Separator();
+
+		ImGui::Text("Sun ortho projection");
+		ImGui::SliderFloat("Half width",  &graphics::internal::context.sun_ortho_half_width, 5.0f, 300.0f);
+		ImGui::SliderFloat("Half height", &graphics::internal::context.sun_ortho_half_height, 5.0f, 300.0f);
+		ImGui::SliderFloat("Sun distance", &graphics::internal::context.sun_distance, 20.0f, 400.0f);
+		ImGui::SliderFloat("Depth half range", &graphics::internal::context.sun_depth_half_range, 10.0f, 500.0f);
+
+		ImGui::Separator();
+
+		ImGui::Text("Depth bias");
+		ImGui::SliderFloat("Constant", &graphics::internal::context.depth_bias_constant, 0.0f, 50.0f);
+		ImGui::SliderFloat("Slope", &graphics::internal::context.depth_bias_slope, 0.0f, 10.0f);
 		ImGui::End();
 	}
 
@@ -370,6 +384,8 @@ void render(const graphics::internal::FrameData& fd, double time) {
 	};
 
 	vkBeginCommandBuffer(fd.command_buffer, &buffer_begin_info);
+
+	graphics::internal::drawShadowPass(fd);
 
 	VkClearValue clear_values[] = {
 		{

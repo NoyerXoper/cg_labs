@@ -69,6 +69,7 @@ struct Vertex {
 struct FrameUniform {
 	glm::mat4 view;
 	glm::mat4 perspective;
+	glm::mat4 light_vp;
 	alignas(16) glm::vec3 camera_pos;
 	alignas(16) glm::vec3 direction_light;
 	alignas(16) glm::vec3 color_light;
@@ -96,7 +97,9 @@ struct TextureData {
 class Camera {
 public:
 	static bool is_persp;
-	Camera(float speed, float sensitivity) noexcept;
+	Camera(float speed, float sensitivity, 
+	       const glm::vec3& initial_pos = glm::vec3{0.0f, 0.0f, 0.0f},
+	       float pitch_down_deg = 0.0f) noexcept;
 
 	glm::mat4 getView() const noexcept;	
 
@@ -197,11 +200,18 @@ struct Context {
 	VkBuffer vertex_buffer;
 	VkBuffer index_buffer;
 
-	Camera cam{7.0f, 0.004};
+	Camera cam{7.0f, 0.004, glm::vec3{0.0f, 6.0f, 24.0f}, 16.0f};
 
 	glm::vec3 direction_light{-0.3f, -1.0f, -0.5f};
 	glm::vec3 color_light{1.0f, 1.0f, 1.0f};
     float ambient = 0.3f;
+
+	float sun_ortho_half_width = 120.0f;
+	float sun_ortho_half_height = 120.0f;
+	float sun_distance = 100.0f;
+	float sun_depth_half_range = 200.0f;
+	float depth_bias_constant = 5.0f;
+	float depth_bias_slope = 3.0f;
 };
 
 struct FrameData {
@@ -857,6 +867,7 @@ extern Context context;
 void updateGlobalUniformBuffers();
 
 void drawAllObjects(const FrameData& fd, double time);
+void drawShadowPass(const FrameData& fd);
 
 bool initialize(GLFWwindow* const window);
 void shutdown();
